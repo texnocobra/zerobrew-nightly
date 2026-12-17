@@ -1,0 +1,120 @@
+# Builds zerobrew (darwin-arm64) from upstream main and publishes one release per upstream commit.
+# Tag format: main-<full upstream sha>. A commit that already has a release is skipped,
+# so the nightly run is a no-op when upstream main did not move.
+name: nightly
+
+on:
+  schedule:
+    # Off the top of the hour: GitHub delays/drops scheduled jobs under load at :00
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      rev:
+        description: "Full 40-char upstream commit sha (empty = tip of main)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write  # needed to create tags and releases in this repo
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: zerobrewhq/zerobrew
+
+jobs:
+  build:
+    runs-on: macos-latest  # Apple Silicon (arm64) runner
+    steps:
+      - name: Resolve upstream commit
+        id: rev
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_REV: ${{ inputs.rev }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${INPUT_REV}" ]]; then
+            sha="${INPUT_REV}"
+          else
+            sha="$(git ls-remote "https://github.com/${UPSTREAM}" refs/heads/main | cut -f1)"
+          fi
+          # Consumers download by full sha, so reject short ones early
+          [[ "${sha}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::not a full sha: ${sha}"; exit 1; }
+          # Only a build of the current tip becomes "Latest"; manual rebuilds of old commits must not
+          if [[ -z "${INPUT_REV}" ]]; then echo "latest=true" >> "${GITHUB_OUTPUT}"; else echo "latest=false" >> "${GITHUB_OUTPUT}"; fi
+          echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
+          echo "tag=main-${sha}" >> "${GITHUB_OUTPUT}"
+          if gh release view "main-${sha}" -R "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            echo "exists=true" >> "${GITHUB_OUTPUT}"
+            echo "Release main-${sha} already exists, nothing to do"
+          else
+            echo "exists=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Fetch upstream source
+        if: steps.rev.outputs.exists == 'false'
+        env:
+          SHA: ${{ steps.rev.outputs.sha }}
+        run: |
+          set -euo pipefail
+          # Plain git instead of a checkout action: fewer third-party dependencies
+          git init -q src
+          git -C src fetch -q --depth 1 "https://github.com/${UPSTREAM}" "${SHA}"
+          git -C src checkout -q FETCH_HEAD
+
+      - name: Build
+        if: steps.rev.outputs.exists == 'false'
+        working-directory: src
+        env:
+          # Upstream release CI forces static liblzma; this env var is the usual switch for
+          # the lzma-sys family of crates. The otool check below catches it if it is not enough.
+          LZMA_API_STATIC: "1"
+        run: |
+          set -euo pipefail
+          # Installs the toolchain pinned in rust-toolchain.toml (rustup >= 1.28 no longer auto-installs)
+          rustup toolchain install
+          cargo build --release --locked --bin zb --bin zbx --bin zb-brew
+
+      - name: Verify binaries
+        if: steps.rev.outputs.exists == 'false'
+        working-directory: src/target/release
+        run: |
+          set -euo pipefail
+          for bin in zb zbx zb-brew; do
+            otool -L "${bin}"
+            # Only system libraries are allowed; a Homebrew dylib would break on a clean Mac
+            if otool -L "${bin}" | tail -n +2 | grep -vE '^[[:space:]]+(/usr/lib/|/System/)'; then
+              echo "::error::${bin} links a non-system library"
+              exit 1
+            fi
+          done
+          ./zb --version
+
+      - name: Package
+        if: steps.rev.outputs.exists == 'false'
+        run: |
+          set -euo pipefail
+          mkdir dist
+          for bin in zb zbx zb-brew; do
+            cp "src/target/release/${bin}" "dist/${bin}-darwin-arm64"
+          done
+          (cd dist && shasum -a 256 *-darwin-arm64 > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Publish release
+        if: steps.rev.outputs.exists == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ steps.rev.outputs.sha }}
+          TAG: ${{ steps.rev.outputs.tag }}
+          LATEST: ${{ steps.rev.outputs.latest }}
+        run: |
+          set -euo pipefail
+          # A regular release (not pre-release), so /releases/latest/download/<asset> works without the API
+          gh release create "${TAG}" dist/* \
+            -R "${GITHUB_REPOSITORY}" \
+            --latest="${LATEST}" \
+            --title "main @ ${SHA:0:12}" \
+            --notes "Built from https://github.com/${UPSTREAM}/commit/${SHA}"
