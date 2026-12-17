@@ -8,8 +8,9 @@
 # Remote:
 #   curl -fsSL https://raw.githubusercontent.com/texnocobra/zerobrew-nightly/master/install.zsh | zsh -s -- [<full-sha>]
 #
-# Layout (same defaults as upstream; values already exported in the environment win):
+# Layout (values already exported in the environment win):
 #   binaries     ${ZEROBREW_BIN:-~/.local/bin}/{zb,zbx,zb-brew}
+#   zb data dir  ${ZEROBREW_DIR:-${XDG_DATA_HOME}/zerobrew}   (upstream default ~/.zerobrew is not XDG)
 #   root/prefix  ${ZEROBREW_ROOT:-/opt/zerobrew}
 # Shell rc files are never modified.
 
@@ -20,7 +21,10 @@ readonly -a BINARIES=(zb zbx zb-brew)
 
 export ZEROBREW_ROOT="${ZEROBREW_ROOT:-/opt/zerobrew}"
 export ZEROBREW_PREFIX="${ZEROBREW_PREFIX:-${ZEROBREW_ROOT}}"
-readonly BIN_DIR="${ZEROBREW_BIN:-${HOME}/.local/bin}"
+# Exported, not just used locally: zb init falls back to ~/.zerobrew and ~/.zerobrew/bin otherwise
+export ZEROBREW_DIR="${ZEROBREW_DIR:-${XDG_DATA_HOME:-${HOME}/.local/share}/zerobrew}"
+export ZEROBREW_BIN="${ZEROBREW_BIN:-${HOME}/.local/bin}"
+readonly BIN_DIR="${ZEROBREW_BIN}"
 
 # Global on purpose: a function-scoped EXIT trap in zsh runs after the function's locals are gone
 typeset -g _tmp_dir=""
@@ -86,12 +90,12 @@ init_zerobrew() {
 
 report() {
   "${BIN_DIR}/zb" --version
-  if (( ! ${path[(Ie)${BIN_DIR}]} )); then
-    print -u2 "Note: ${BIN_DIR} is not in PATH"
-  fi
-  if (( ! ${path[(Ie)${ZEROBREW_PREFIX}/bin]} )); then
-    print -u2 "Note: ${ZEROBREW_PREFIX}/bin is not in PATH"
-  fi
+  local dir
+  for dir in "${BIN_DIR}" "${ZEROBREW_PREFIX}/bin" "${ZEROBREW_PREFIX}/sbin"; do
+    if (( ! ${path[(Ie)${dir}]} )); then
+      print -u2 "Note: ${dir} is not in PATH"
+    fi
+  done
 }
 
 main() {
@@ -127,7 +131,7 @@ main() {
   report
 }
 
-# Top-level traps: cleanup on any exit (incl. ERR_EXIT); signals are turned into an exit
+# Top-level traps: cleanup on any exit (incl[118;1:3u. ERR_EXIT); signals are turned into an exit
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
